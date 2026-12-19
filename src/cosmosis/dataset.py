@@ -183,10 +183,11 @@ class Pad1d:
         self.value = value
 
     def __call__(self, arr: np.ndarray) -> np.ndarray:
-        arr = np.asarray(arr)
+        arr = np.asarray(arr, dtype=object if isinstance(self.value, str) else None)
         if arr.shape[0] >= self.length:
             return arr[: self.length]
         return np.pad(arr, (0, self.length - arr.shape[0]), constant_values=self.value)
+
 
 
 class AsTensor:
