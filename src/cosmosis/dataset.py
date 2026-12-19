@@ -1,419 +1,269 @@
+"""Minimal, PyTorch-idiomatic dataset and preprocessing utilities."""
+
 from abc import ABC, abstractmethod
-import logging, pickle, os
+import logging
+from pathlib import Path
+import pickle
+from typing import Any, Callable, Sequence
 
-from pandas.api.types import CategoricalDtype
 import numpy as np
+from PIL import Image, ImageFile, ImageStat
+import torch
+from torch.utils.data import Dataset, Subset, random_split
 
-from torch.utils.data import Dataset
-from torch import as_tensor, squeeze, is_tensor, cat
-from torch import float32, int64
-
-from PIL import ImageFile, Image, ImageStat
 ImageFile.LOAD_TRUNCATED_IMAGES = True
-
-#scikit and torchvision datasets are imported by their wrapper classes SKDS and TVDS
-
 logger = logging.getLogger(__name__)
 
+
+def split_dataset(
+    dataset: Dataset,
+    splits: Sequence[float] = (0.7, 0.15),
+    seed: int | None = None,
+    subset: float | None = None,
+) -> tuple[Subset, ...]:
+    """Deterministically split a Dataset into (train, val) or (train, val, test).
+
+    Uses a local torch.Generator so global RNG state is never mutated.
+    """
+    gen = torch.Generator()
+    if seed is not None:
+        gen.manual_seed(seed)
+
+    base = dataset
+    if subset is not None:
+        n_sub = max(1, int(len(dataset) * subset))
+        idx = torch.randperm(len(dataset), generator=gen)[:n_sub].tolist()
+        base = Subset(dataset, idx)
+
+    total = len(base)
+    if len(splits) == 1:
+        n_train = int(total * splits[0])
+        lengths = [n_train, total - n_train]
+    elif len(splits) == 2:
+        n_train = int(total * splits[0])
+        n_val = int(total * splits[1])
+        lengths = [n_train, n_val, total - n_train - n_val]
+    else:
+        raise ValueError("splits must have length 1 (train,) or 2 (train, val).")
+
+    return tuple(random_split(base, lengths, generator=gen))
+
+
 class CDataset(Dataset, ABC):
-    """Cosmosis Dataset
-    
-    An abstract base class for cosmosis datasets
-    
-    embed_param = {'feature': (voc,vec,padding_idx,trainable),
-                   'feature_3': (4,16,0,True),
-                   'feature_4': (5,16,0,True),
-                   'some_param': True}
-    
-    vocab_feature_3 = ExampleDataset.vocab['feature_3']
-    vocab_feature_4 = ExampleDataset.vocab['feature_4']
-    vocab_feature_6 = ExampleDataset.vocab['feature_6']
-    
-    ds_param = {'train_param': {'input_dict': {
-                                               'X2': ['feature_1','feature_2'], 
-                                               'X3': ['feature_2'],
-                                               'embed_3': ['feature_3'],
-                                               'embed_4': ['feature_4'],
-                                               'y': ['feature_5'],
-                                                },
-                                'transforms': {'feature_1': [ExampleTransform(10), AsTensor()],
-                                               'feature_2': [Reshape(-1), AsTensor()],
-                                               'feature_3': [Pad1d(5), Encode(vocab_feature_3), AsTensor()],
-                                               'feature_4': [Pad1d(5), Encode(vocab_feature_4), AsTensor()],
-                                               'feature_5': [AsTensor()],
-                                               'feature_6': [Pad1d(5), Encode(vocab_feature_6), AsTensor()]},
-                                  'boom': 'bang'}}           
-    
-    keywords: 'input_dict'
-        
-    ds_idx = [1,2,3,...]  
-        a list of indices or keys (ints or strings) to be passed to the Sampler and Dataloader
-        
-    transforms = {'feature_1': [Pad1d(5), Flatten()]}
-        keys are the feature name or index, values are a list of transforms in order of operation
+    """Base dataset supporting feature grouping, per-feature transforms, and pickle caching."""
 
-    Returns {'X2': Tensor, 'X3': Tensor, 'embed_3': Tensor, 'embed_4': Tensor, 'y': Tensor}
-    
-    output should be a single object (dict, Data, tensor) which is parsed in Learn() and then again
-    in the CModel()
-    """    
-    def __init__ (self, input_dict=None, transforms={}, **kwargs):
+    def __init__(
+        self,
+        input_dict: dict[str, list[str]] | None = None,
+        transforms: dict[str, list[Callable]] | None = None,
+        **kwargs: Any,
+    ):
         self.input_dict = input_dict
-        self.transforms = transforms
-        self.ds = self.load_data(**kwargs)        
-        if not hasattr(self, 'ds_idx'):
-            try:
+        self.transforms = transforms or {}
+        self.ds = self.load_data(**kwargs)
+
+        if not hasattr(self, "ds_idx"):
+            if isinstance(self.ds, dict):
                 self.ds_idx = list(self.ds.keys())
-            except:
-                NotImplemented("if dataset is not loaded as a dict \
-                               load_data() must set self.ds_idx")
-                
-        logger.info('CDataset.__init__ len(self.ds_idx): {}'.format(len(self.ds_idx)))
-        
+            elif hasattr(self.ds, "__len__"):
+                self.ds_idx = list(range(len(self.ds)))
+            else:
+                raise NotImplementedError(
+                    "load_data() must return a dict/sequence or set self.ds_idx."
+                )
+
+        logger.info("%s initialized with %d samples", self.__class__.__name__, len(self.ds_idx))
+
     @abstractmethod
-    def load_data(self, dir='./data', use_pickle=False, **kwargs):
-        """
-        self.ds_idx = [1,2,5,17,...] # some subset
-            if no ds_idx provided the entire dataset will be used, 
-            optionally this could be passed to the Selector/Sampler class in its sample_param
-        """
-        # zero is the vocab for the padding index
-        self.vocab = {'feature_4': {'a': 1,'b': 2,'c': 3,'d': 4, '0': 0},
-                      'feature_3': {'z1': 1, 'y1': 2, 'x1': 3, '0': 0},
-                      'feature_6': {'e': 1, 'f': 2, 'g': 3, '0': 0}}
-        
-        if use_pickle and os.path.exists(f'{dir}/{use_pickle}'):
-            ds = self.load_pickle(file=f'{dir}/{use_pickle}')
-            return ds
+    def load_data(self, **kwargs: Any) -> Any:
+        """Load and return the underlying data container."""
 
-        ds = {1: {'feature_1': np.asarray([.04]),
-                       'feature_2': np.asarray([[.02,.03],[.04,.05]]),
-                       'feature_3': np.asarray(['z1']),
-                       'feature_4': np.asarray(['c','c','d']),
-                       'feature_5': np.asarray([1.1]),
-                       'feature_6': np.asarray(['e','f','g'])},
-                   2: {'feature_1': np.asarray([.03]),
-                       'feature_2': np.asarray([[.1,.2],[.3,.4]]),
-                       'feature_3': np.asarray(['x1','z1','y1']),
-                       'feature_4': np.asarray(['d','a','d']),
-                       'feature_5': np.asarray([1.2]),
-                       'feature_6': np.asarray(['f','f','g'])}}
-
-        if use_pickle and not os.path.exists(f'{dir}/{use_pickle}'):
-            self.pickle_data(ds, file=f'{dir}/{use_pickle}')
-
-        return ds
-
-    def load_pickle(self, in_file='./data/test.pkl'):
-        with open(in_file, 'rb') as f:
-            logger.info(f'loading pickle data from {in_file}')
+    @staticmethod
+    def load_pickle(path: str | Path) -> Any:
+        path = Path(path)
+        logger.info("Loading pickle from %s", path)
+        with path.open("rb") as f:
             return pickle.load(f)
 
-    def pickle_data(self, data, in_file='./data/test.pkl'):
-        with open(in_file, 'wb') as f:
+    @staticmethod
+    def save_pickle(data: Any, path: str | Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as f:
             pickle.dump(data, f)
-        logger.info(f'pickle data saved to {in_file}')
-    
-    def __iter__(self):
-        for i in self.ds_idx:
-            yield self.__getitem__(i)
-    
-    def __len__(self):
+        logger.info("Saved pickle to %s", path)
+
+    def __len__(self) -> int:
         return len(self.ds_idx)
-    
-    def __getitem__(self, i):         
-        """if no input_dict is given then the dataset's native __getitem__ is used"""
-        if self.input_dict == None:
-            return self.ds[i]
 
-        datadic = {}
-        for input_key, features in self.input_dict.items():
-            datadic[input_key] = self._get_features(self.ds[i], features)
-        return datadic
-    
-    def _get_features(self, data, features):
-        """load, transform then concatenate selected features"""
-        output = []
-        for f in features:
-            if type(data) == dict: 
-                out = data[f]
-            else:
-                out = getattr(data, f)
+    def __getitem__(self, idx: int) -> Any:
+        key = self.ds_idx[idx]
+        sample = self.ds[key]
+        if self.input_dict is None:
+            return sample
+        return {
+            out_key: self._get_features(sample, features)
+            for out_key, features in self.input_dict.items()
+        }
 
-            if f in self.transforms:
-                transforms = self.transforms[f] # get the list of transforms for this feature
-                for T in transforms:
-                    out = T(out)
-                
-            output.append(out)
-        
-        if len(output) == 1: return output[0] 
-        elif is_tensor(output[0]): return cat(output, dim=-1)
-        else: return np.concatenate(output, axis=-1)
+    def _get_features(self, sample: Any, features: list[str]) -> Any:
+        parts = []
+        for feat in features:
+            val = sample[feat] if isinstance(sample, dict) else getattr(sample, feat)
+            for fn in self.transforms.get(feat, ()):
+                val = fn(val)
+            parts.append(val)
+
+        if len(parts) == 1:
+            return parts[0]
+        if torch.is_tensor(parts[0]):
+            return torch.cat(parts, dim=-1)
+        return np.concatenate(parts, axis=-1)
 
 
-class ExampleDataset(CDataset):
-    # zero is the vocab for the padding index
-    vocab = {'feature_4': {'a': 1,'b': 2,'c': 3,'d': 4, '0': 0},
-             'feature_3': {'z1': 1, 'y1': 2, 'x1': 3, '0': 0},
-             'feature_6': {'e': 1, 'f': 2, 'g': 3, '0': 0}}
-    
-    def load_data(self, boom='bust'):
-        
-        datadic = {1: {'feature_1': np.asarray([.04]),
-                       'feature_2': np.asarray([[.02,.03],[.04,.05]]),
-                       'feature_3': np.asarray(['z1']),
-                       'feature_4': np.asarray(['c','c','d']),
-                       'feature_5': np.asarray([1.1]),
-                       'feature_6': np.asarray(['e','f','g'])},
-                   2: {'feature_1': np.asarray([.03]),
-                       'feature_2': np.asarray([[.1,.2],[.3,.4]]),
-                       'feature_3': np.asarray(['x1','z1','y1']),
-                       'feature_4': np.asarray(['d','a','d']),
-                       'feature_5': np.asarray([1.2]),
-                       'feature_6': np.asarray(['f','f','g'])}}
-        
-        logger.info(f'ExampleDataset.load_data: {boom}')
-        return datadic
+class Encoder:
+    """Maps categorical tokens to int64 indices and back."""
 
-
-class Encode():
-    """A transform which converts a list of categorical features to an array of ints 
-    (which can then be fed to an embedding layer)
-    
-    arr = numpy array or list of categorical values
-    vocab = {'feature': int, 'pad_token': pad_value} 
-    """
-    def __init__(self, vocab={}, pad_token='0', pad_value=0):
-        self.vocab = vocab
-        self.vocab[pad_token] = pad_value
+    def __init__(
+        self,
+        vocab: dict[Any, int] | None = None,
+        pad_token: Any = "0",
+        pad_value: int = 0,
+    ):
+        self.vocab = dict(vocab) if vocab is not None else {}
+        self.vocab.setdefault(pad_token, pad_value)
         self.rev_vocab = {v: k for k, v in self.vocab.items()}
 
-    def __call__(self, tokens):
-        idx = []
-        for i in np.reshape(tokens, -1):
-            idx.append(np.reshape(np.asarray(self.vocab[i]), -1).astype('int64'))
-            
-        return np.hstack(idx)
+    def __call__(self, tokens: Any) -> np.ndarray:
+        flat = np.asarray(tokens).reshape(-1)
+        return np.array([self.vocab[t] for t in flat], dtype=np.int64)
 
-    def decode(self, idx):
-        tokens = []
-        for i in np.reshape(idx, -1):
-            tokens.append(self.rev_vocab[i])
-
-        return tokens
+    def decode(self, indices: Any) -> list[Any]:
+        flat = np.asarray(indices).reshape(-1)
+        return [self.rev_vocab[int(i)] for i in flat]
 
 
 class TDataset(CDataset):
-    """Transfomer Dataset
-    self.d_seq = number of tokens in the input sequence (the context window size)
-    self.ds = [token,token,token]
-    self.ds_idx = [0,1,2,...,n-self.d_seq-1]
-    position feature is created on the fly in __getitem__
-    """
-    def __getitem__(self, i):
-        
-        X = self.ds[i:i+self.d_seq]
-        y = self.ds[i+1:i+1+self.d_seq]
-        pos = np.arange(0, self.d_seq, dtype=np.int64) 
-        
-        _data = {'tokens': X, 'y': y, 'position': pos}
-        data = {}
-        
-        for feature in _data:
-            out = _data[feature]
-            if feature in self.transforms:
-                Transforms = self.transforms[feature]
-                for T in Transforms:
-                    out = T(out)
-            data[feature] = out
-            
-        del _data
-        return data
+    """Sliding-window token dataset for autoregressive sequence models."""
 
-    @abstractmethod
-    def load_data(self, d_seq=100, prompt=None, tokenizer=None, encoder=Encode, vocab={}):
-        # tokenize in the loading step
-        self.tokenizer = tokenizer
-        self.encoder = encoder(vocab=vocab)
-        self.d_seq = d_seq # n tokens (context window size)
-        if prompt == None:
-            ds = self.encoder(self.tokenizer(load_some_strings()))
-            self.ds_idx = list(range(ds.shape[-1]-self.d_seq-1))
-        else:
-            ds = self.encoder(self.tokenizer(prompt))
-            self.ds_idx = [0]
-            self.d_seq = ds.shape[0]
-        
-        print('len(self.ds_idx): ', len(self.ds_idx))
-        return ds
+    def __init__(
+        self,
+        tokens: Sequence[int] | np.ndarray,
+        d_seq: int = 128,
+        transforms: dict[str, list[Callable]] | None = None,
+    ):
+        self.d_seq = d_seq
+        super().__init__(input_dict=None, transforms=transforms, tokens=tokens)
 
-class PrintArray():
-    """A transformer for printing data for debugging purposes"""
-    def __call__(self, arr):
-        print('arr: {}, shape: {}, dtype: {}'.format(arr, arr.shape, arr.dtype))
+    def load_data(self, tokens: Sequence[int] | np.ndarray) -> np.ndarray:
+        arr = np.asarray(tokens, dtype=np.int64)
+        n_windows = max(0, len(arr) - self.d_seq)
+        self.ds_idx = list(range(n_windows))
         return arr
-    
-class Pad1d():
-    """Transforms a numpy array"""
-    def __init__(self, pad):
-        self.pad = pad
-    def __call__(self, arr):
-        return np.pad(arr, (0, (self.pad - arr.shape[0])))
-        
-class ImStat(ImageStat.Stat):
-    """A class for calculating a PIL image mean and std dev"""
-    def __add__(self, other):
-        return ImStat(list(map(np.add, self.h, other.h)))
-    
-class ImageDatasetStats():
-    """A class for calculating an image datasets mean and std dev"""
-    def __init__(self, dataset):
-        self.stats = None
-        i = 1
-        logger.info('images to process: {}'.format(len(dataset.ds_idx)))
-        for data in dataset:
-            if self.stats == None:
-                self.stats = ImStat(data['image'])
-            else: 
-                self.stats += ImStat(data['image'])
-                i += 1
-            if i % 10000 == 0:
-                logger.info('images processed: {}'.format(i))
-        logger.info('mean: {}, stddev: {}'.format(self.stats.mean, self.stats.stddev))
 
-class LoadImage():
-    """A transformer for use with image file based datasets
-    transforms (loads) an image filename into a PIL image"""
-    def __call__(self, filename):
-        return Image.open(filename)
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        i = self.ds_idx[idx]
+        sample = {
+            "tokens": torch.as_tensor(self.ds[i : i + self.d_seq], dtype=torch.long),
+            "position": torch.arange(self.d_seq, dtype=torch.long),
+            "y": torch.as_tensor(self.ds[i + 1 : i + 1 + self.d_seq], dtype=torch.long),
+        }
+        for key, val in sample.items():
+            for fn in self.transforms.get(key, ()):
+                val = fn(val)
+            sample[key] = val
+        return sample
 
-class AsTensor():
-    """Transforms a numpy array to a torch tensor"""
-    def __init__(self, datatype=None):
-        if type(datatype) == str:
-            if datatype == 'float32':
-                self.datatype = float32
-            elif datatype == 'int64':
-                self.datatype = int64
-            else:
-                raise ValueError('AsTensor() datatype string must be "float32" or "int64"')
-        else:           
-            self.datatype = datatype
-        
-    def __call__(self, arr):
-        if type(arr) == list:
-            return [as_tensor(arr[0], dtype=self.datatype)] #embedding indices
+
+class Pad1d:
+    """Right-pad (or truncate) a 1D numpy array to a fixed length."""
+
+    def __init__(self, length: int, value: Any = 0):
+        self.length = length
+        self.value = value
+
+    def __call__(self, arr: np.ndarray) -> np.ndarray:
+        arr = np.asarray(arr)
+        if arr.shape[0] >= self.length:
+            return arr[: self.length]
+        return np.pad(arr, (0, self.length - arr.shape[0]), constant_values=self.value)
+
+
+class AsTensor:
+    """Convert an array-like input to a torch.Tensor with optional dtype."""
+
+    _DTYPE_MAP = {
+        "float32": torch.float32,
+        "float64": torch.float64,
+        "int64": torch.int64,
+        "long": torch.long,
+    }
+
+    def __init__(self, dtype: str | torch.dtype | None = None):
+        if isinstance(dtype, str):
+            if dtype not in self._DTYPE_MAP:
+                raise ValueError(f"Unsupported dtype string: {dtype!r}")
+            self.dtype = self._DTYPE_MAP[dtype]
         else:
-            return as_tensor(arr, dtype=self.datatype)
-        
-class AsSparse():
-    """Transforms a numpy array to a torch sparse tensor"""
-    def __call__(self, arr):
-        return as_tensor(arr).to_sparse()
-        
-class Reshape():
-    """Transforms a numpy array"""
-    def __init__(self, shape):
-        self.shape = shape
-        
-    def __call__(self, arr):
-        return np.reshape(arr, self.shape)
-    
-class FlattenN():
-    """Transforms a numpy array"""
-    def __call__(self, arr):
-        return np.reshape(arr, -1)
-    
-class Concat():
-    """Transforms a list of numpy arrays"""
-    def __call__(self, data):
-        return np.concatenate(data)
+            self.dtype = dtype
 
-class AsArray():
-    """Transforms a list to a numpy array"""
-    def __init__(self, datatype=None):
-        self.datatype = datatype
-    def __call__(self, data):
-        return np.asarray(data, dtype=self.datatype)
-    
-class Transpose():
-    """Transforms a numpy array"""
-    def __call__(self, arr):
-        return np.transpose(arr)
+    def __call__(self, arr: Any) -> torch.Tensor:
+        return torch.as_tensor(arr, dtype=self.dtype)
 
-class SqueezeT():
-    """Transforms a torch array"""
-    def __call__(self, arr):
-        return squeeze(arr)
-    
-class SqueezeN():
-    """Transforms a numpy array"""
-    def __call__(self, arr):
-        return np.squeeze(arr)
-    
-class DType():
-    """Transforms a numpy array"""
-    def __init__(self, datatype):
-        self.datatype = datatype
-        
-    def __call__(self, arr):
-        return arr.astype(self.datatype)
-    
-class Index():
-    """Transforms a numpy array"""
-    def __init__(self, i):
-        self.i = i
-    def __call__(self, arr):
-        return np.reshape(arr[:,self.i], -1)
 
-class ExpandN():
-    """Transforms a numpy array"""
-    def __init__(self, axis=0):
-        self.axis = axis
-    def __call__(self ,arr):
-        return np.expand_dims(arr, axis=self.axis)
-    
-class TVDS(CDataset):
-    """A wrapper for torchvision.datasets
-    dataset = torchvision datasets class name str ('FakeData')
-    tv_param = dict of torchvision.dataset parameters ({'size': 1000})
-    """
-    def __getitem__(self, i):
-        image = self.ds[i][0]
-        label = self.ds[i][1]
-        return {'image': image,
-                'y': label}
-        
-    def load_data(self, dataset, tv_param):
-        logger.info('creating torch vision {} dataset...'.format(dataset))
+class TVDataset(CDataset):
+    """Thin wrapper around torchvision.datasets returning {'image': ..., 'y': ...}."""
+
+    def load_data(self, dataset: str, tv_param: dict[str, Any] | None = None) -> Any:
         from torchvision import datasets as tvds
-        ds = getattr(tvds, dataset)(**tv_param)
-        self.ds_idx = list(range(len(ds)))
-        return ds
-        
-        
-class SKDS(CDataset):
-    """A wrapper for sklearn.datasets
-    https://scikit-learn.org/stable/datasets/sample_generators.html
-    dataset = sklearn datasets method name str ('make_regression')
-    sk_param = dict of sklearn.datasets parameters ({'n_samples': 100})
-    """   
-    def load_data(self, dataset, sk_param):
-        logger.info('creating scikit learn {} dataset...'.format(dataset))
-        from sklearn import datasets as skds              
-        ds = getattr(skds, dataset)(**sk_param)
-        datadic = {}
-        for i in range(len(ds[0])):
-            datadic[i] = {'X': np.reshape(ds[0][i-1], -1),
-                          'y': np.reshape(ds[1][i-1], -1)}
-        return datadic
 
-    
+        logger.info("Creating torchvision dataset: %s", dataset)
+        return getattr(tvds, dataset)(**(tv_param or {}))
 
-    
-    
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        image, label = self.ds[self.ds_idx[idx]]
+        return {"image": image, "y": label}
 
 
+class SKDataset(CDataset):
+    """Thin wrapper around sklearn.datasets sample generators."""
+
+    def load_data(self, dataset: str, sk_param: dict[str, Any] | None = None) -> list[dict[str, np.ndarray]]:
+        from sklearn import datasets as skds
+
+        logger.info("Creating sklearn dataset: %s", dataset)
+        X, y = getattr(skds, dataset)(**(sk_param or {}))
+        return [
+            {
+                "X": np.asarray(X[i], dtype=np.float32).reshape(-1),
+                "y": np.asarray(y[i], dtype=np.float32).reshape(-1),
+            }
+            for i in range(len(X))
+        ]
 
 
+def compute_image_stats(
+    dataset: Dataset,
+    image_key: str = "image",
+    log_every: int = 10_000,
+) -> tuple[list[float], list[float]]:
+    """Compute per-channel mean and stddev across a PIL image dataset."""
+    hist: list[np.ndarray] | None = None
+    for i, sample in enumerate(dataset, start=1):
+        img = sample[image_key] if isinstance(sample, dict) else sample
+        if not isinstance(img, Image.Image):
+            img = Image.open(img)
+        stat = ImageStat.Stat(img)
+        if hist is None:
+            hist = [np.array(stat.h, dtype=np.int64)]
+        else:
+            hist[0] += np.array(stat.h, dtype=np.int64)
+        if i % log_every == 0:
+            logger.info("Processed %d images", i)
+
+    if hist is None:
+        raise ValueError("Dataset is empty.")
+
+    combined = ImageStat.Stat(hist[0].tolist())
+    logger.info("Image stats — mean: %s, stddev: %s", combined.mean, combined.stddev)
+    return combined.mean, combined.stddev

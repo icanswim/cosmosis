@@ -1,424 +1,338 @@
-import logging
-from math import sqrt
+"""Minimal, PyTorch-idiomatic model building blocks and architectures."""
 
-from torch import nn, cat, flatten, arange, topk
-from torch import multinomial, transpose, tril, ones, long
+import logging
+from typing import Any, Sequence
+
+import torch
+from torch import nn
 from torch.nn import functional as F
 
-# torchvision models are imported by its launcher tv_models()
-
 logger = logging.getLogger(__name__)
-  
+
+
+def ff_unit(
+    in_features: int,
+    out_features: int,
+    activation: str | None = "ReLU",
+    norm: bool = True,
+    dropout: float | None = 0.2,
+) -> nn.Sequential:
+    """Linear -> optional BatchNorm1d -> optional Activation -> optional Dropout."""
+    layers: list[nn.Module] = [nn.Linear(in_features, out_features)]
+    if norm:
+        layers.append(nn.BatchNorm1d(out_features))
+    if activation is not None:
+        layers.append(getattr(nn, activation)())
+    if dropout is not None:
+        layers.append(nn.Dropout(dropout))
+    return nn.Sequential(*layers)
+
+
+def conv_unit(
+    in_channels: int,
+    out_channels: int,
+    kernel_size: int = 3,
+    stride: int = 1,
+    padding: int = 1,
+    dilation: int = 1,
+    bias: bool = False,
+    activation: str | None = "ReLU",
+    dropout: float | None = None,
+    pool: tuple[int, int, int] | None = (5, 2, 1),
+) -> nn.Sequential:
+    """Conv2d -> BatchNorm2d -> optional Activation -> optional MaxPool2d -> Conv2d -> optional Dropout."""
+    layers: list[nn.Module] = [
+        nn.Conv2d(in_channels, out_channels, kernel_size, stride, padding, dilation, bias=bias),
+        nn.BatchNorm2d(out_channels),
+    ]
+    if activation is not None:
+        layers.append(getattr(nn, activation)())
+    if pool is not None:
+        layers.append(nn.MaxPool2d(kernel_size=pool[0], stride=pool[1], padding=pool[2]))
+    layers.append(
+        nn.Conv2d(out_channels, out_channels, kernel_size, stride, padding, dilation, bias=bias)
+    )
+    if dropout is not None:
+        layers.append(nn.Dropout(dropout))
+    return nn.Sequential(*layers)
+
+
 class CModel(nn.Module):
-    """A base class for cosmosis pytorch models
-    model_param = {}
-    embed_param = {'feature': (voc, vec, padding_idx, trainable)}
-        'feature' = name/key of feature to be embedded
-        voc = vocabulary size (int) 
-        vec = length of the embedding vectors (int)
-        padding_idx = None/int 
-        param.requires_grad = True/False
+    """Base PyTorch model with native nn.ModuleDict embeddings and flexible input handling.
 
-    init_weights = True/False
-    data_keys = ['X'] use if passing a data object (as opposed to a data dict), a list of 
-        features to be exacted, concatenated and passed to the model
-
-    y = 'y' the feature NOT to be passed to the model
-
+    Args:
+        embed_param: Mapping of feature name -> (vocab_size, embed_dim, padding_idx, trainable).
+        flatten_embeddings: If True, flatten each embedded tensor starting at embed_start_dim.
+        embed_start_dim: Dimension to start flattening embeddings (default: 1, preserving batch dim).
+        data_keys: Attribute names to extract when `data` is an object rather than a dict/tensor.
+        target_key: Key to exclude when concatenating dict inputs.
     """
-    def __init__(self, model_param):
+
+    def __init__(
+        self,
+        embed_param: dict[str, tuple[int, int, int | None, bool]] | None = None,
+        flatten_embeddings: bool = False,
+        embed_start_dim: int = 1,
+        data_keys: Sequence[str] = ("X",),
+        target_key: str | None = "y",
+    ):
         super().__init__()
+        self.data_keys = tuple(data_keys)
+        self.target_key = target_key
+        self.flatten_embeddings = flatten_embeddings
+        self.embed_start_dim = embed_start_dim
+        self.embeddings = nn.ModuleDict()
+        self.layers = nn.ModuleList()
 
-        self.data_keys = model_param.get('data_keys', ['X'])
+        if embed_param:
+            for feat, (vocab_size, embed_dim, padding_idx, trainable) in embed_param.items():
+                emb = nn.Embedding(vocab_size, embed_dim, padding_idx=padding_idx)
+                emb.weight.requires_grad = trainable
+                self.embeddings[feat] = emb
 
-        self.y = model_param.get('y', 'y') # target feature label
+    def count_params(self, trainable_only: bool = False) -> int:
+        params = (p for p in self.parameters() if not trainable_only or p.requires_grad)
+        return sum(p.numel() for p in params)
 
-        self.device = model_param.pop('device', 'cpu')
-
-        self.embed_param = model_param.get('embed_param', None)
-        if self.embed_param is not None:
-            self.embedding_layer = self.create_embedding_layer()
-            if 'flatten' not in self.embed_param:
-                self.embed_param['flatten'] = False
+    def embed_features(self, data: Any) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
+        for feat, emb in self.embeddings.items():
+            if isinstance(data, dict):
+                tokens = data[feat]
+            elif hasattr(data, feat):
+                tokens = getattr(data, feat)
             else:
-                if 'start_dim' not in self.embed_param:
-                    self.embed_param['start_dim'] = 0 
-                    
-        self.build(**model_param)
-        
-        if hasattr(self, 'layers'):
-            self.layers = nn.ModuleList(self.layers)
-            
-        self.init_weights()
-        logger.info('CModel.__init__{} model loaded...'.format(self.__class__.__name__))
-        self.get_num_params()
-                            
-    def build(self, **model_param):
-        self.layers = []
-        raise NotImplementedError('subclass and implement build()...')
+                tokens = data
+            val = emb(tokens)
+            if self.flatten_embeddings:
+                val = torch.flatten(val, start_dim=self.embed_start_dim)
+            out[feat] = val
+        return out
 
-    def init_weights(self):
-        """
-        define _init_weights for custom weight initializations
+    def forward(self, data: Any) -> torch.Tensor:
+        exclude = set(self.embeddings.keys())
+        if self.target_key is not None:
+            exclude.add(self.target_key)
 
-        def _init_weights(self, module):
-            if isinstance(module, torch.nn.Layer):
-                torch.nn.init.func_(module.weight, **kwargs)
-                if module.bias is not None:
-                    torch.nn.init.func_(module.bias)
-        """
-        if hasattr(self, '_init_weights'):
-            logger.info('CModel.init_weights applying _init_weights...')
-            self.apply(self._init_weights)
+        parts: list[torch.Tensor] = []
+        if isinstance(data, dict):
+            parts.extend(v for k, v in data.items() if k not in exclude)
+        elif torch.is_tensor(data):
+            if not self.embeddings:
+                parts.append(data)
+        elif self.data_keys and all(hasattr(data, k) for k in self.data_keys):
+            parts.extend(getattr(data, k) for k in self.data_keys if k not in exclude)
         else:
-            logger.info('CModel.init_weights default weight initialization...')
+            parts.append(data)
 
-    def reset_parameters(self):
-        for m in self.layers:
-            if hasattr(m, 'reset_parameters'):
-                m.reset_parameters()
-         
-    def get_num_params(self):
-        n_params = sum(p.numel() for p in self.parameters())
-        logger.info('CModel.get_num_params number of model parameters: {}'.format(n_params))
-        
-    def create_embedding_layer(self):
-        """
-        creates the embedding layer per the embed_param
-        
-        'feature' = name/key of feature to be embedded
-        voc = int (vocabulary size)
-        vec = int (embedding dimension length)
-        padding_idx = 0 (the token used for padding)
-        trainable = True/False (feed gradient back to the embedding)
+        if self.embeddings:
+            parts.extend(self.embed_features(data).values())
 
-        embed_param = {'feature':(voc,vec,padding_idx,trainable),
-                       'feature_3':(4,16,0,True),
-                       'some_param': True}
+        x = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+        for layer in self.layers:
+            x = layer(x)
+        return x
 
-        returns embedded = {'feature': nn.Embedding(voc,vec,padding_idx,trainable),
-                            'feature2': nn.Embedding(10,32,0,True)}
-        """
-        embedding_layer = {}
-        
-        for feature, param in self.embed_param.items():                
-            if type(param) == tuple and len(param) == 4:
-                voc, vec, padding_idx, trainable = param
-                embedding_layer[feature] = nn.Embedding(voc, vec, padding_idx).to(self.device)
-                embedding_layer[feature].weight.requires_grad = trainable
-            else:
-                continue
-                
-        return embedding_layer
+    def adapt(self, in_features: int, out_features: int, dropout: float | None = 0.2) -> None:
+        """Prepend a trainable adapter block ahead of existing layers."""
+        adapter = ff_unit(in_features, out_features, activation=None, dropout=dropout)
+        self.layers.insert(0, adapter)
 
-    def embed_features(self, data):
-        """
-        passes the tokens to the embedding layer
 
-        categorical features or tokens can be passed to the embedding layer in any of 3 ways:
-            data['feature'] = torch.int64 
-            data.feature = torch.int64
-            torch.int64
-        
-        embed_param = {'feature':(voc,vec,padding_idx,trainable),
-                       'feature_3':(4,16,0,True),
-                       'some_param': True}
-        
-        returns embedded = {'feature': torch.tensor,
-                            'feature_3': torch.tensor}
-        """
-        embedded = {}
-        for feature, param in self.embed_param.items():
-            if type(param) == tuple and len(param) == 4:
-                if type(data) == dict:
-                    embed = self.embedding_layer[feature](data[feature])
-                elif hasattr(data, feature):
-                    embed = self.embedding_layer[feature](getattr(data, feature))
-                else:
-                    embed = self.embedding_layer[feature](data)
-                
-                embedded[feature] = embed
-
-        return embedded
-
-    def forward(self, data):
-        """
-        data can have the form:
-            data['feature'] = array
-            data.feature = array
-            array
-
-        array can be type numpy or torch
-        """
-        X = []
-        filter_keys = [] # keys not to be included
-        if self.y is not None: filter_keys.append(self.y)
-
-        # if any features are to be embedded, embed them, add keys to filter
-        if self.embed_param is not None:
-            embedded = []
-            embedded_dict = self.embed_features(data)
-            for e, embed in embedded_dict.items():
-                if self.embed_param['flatten']:
-                    embed = flatten(embed, start_dim=self.embed_param['start_dim'])
-                embedded.append(embed)
-                filter_keys.append(e)
-            embedded = cat(embedded, dim=-1) 
-        # data can be passed as a dict 
-        if type(data) == dict:
-            for k in data.keys(): 
-                if k not in filter_keys:
-                    X.append(data[k])
-            if len(X) != 0: X = cat(X, dim=-1) 
-        # or as a data object
-        elif self.data_keys is not None and all(hasattr(data, dk) for dk in self.data_keys): 
-            for k in self.data_keys:
-                if k not in filter_keys:
-                    X.append(getattr(data, k))
-            X = cat(X, dim=-1)
-        # or as an array
-        else:
-            X = data
-        # cat any features with any embedded features    
-        if self.embed_param is not None:
-            if len(X) == 0:
-                X = embedded
-            else:
-                X = cat([X, embedded], dim=-1)
-        # pass the prepared features to the model 
-        for l in self.layers:
-            X = l(X)
-            
-        return X
-    
-    def adapt(self, in_channels, out_channels, dropout):
-        """prepends a trainable feedforward layer.  
-        saving and reinitializing adapted models is problematic"""
-        for l in self.ff_unit(in_channels, out_channels, activation=None, dropout=dropout)[::-1]:
-            self.layers.insert(0, l)
-            
-    def ff_unit(self, in_channels, out_channels, 
-                    activation='ReLU', norm=True, dropout=.2):
-        
-        ffu = []
-        ffu.append(nn.Linear(in_channels, out_channels))
-        if norm: ffu.append(nn.BatchNorm1d(out_channels))
-        if activation is not None: ffu.append(getattr(nn, activation)())
-        if dropout is not None: ffu.append(nn.Dropout(dropout))
-            
-        return nn.Sequential(*ffu)
-    
-    def conv_unit(self, in_channels, out_channels, kernel_size=3, 
-                  stride=1, padding=1, dilation=1, groups=1, bias=False, 
-                  activation='ReLU', dropout=None, pool=(5,2,1)):
-        conv = []
-        conv.append(nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size,
-                              stride=stride, padding=padding, dilation=dilation, bias=bias))
-        conv.append(nn.BatchNorm2d(out_channels))
-        if activation is not None: ffu.append(getattr(nn, activation)())
-        if pool is not None: conv.append(nn.MaxPool2d(kernel_size=pool[0], stride=pool[1], padding=pool[2]))
-        conv.append(nn.Conv2d(out_channels, out_channels, kernel_size=kernel_size, 
-                              stride=stride, padding=padding, dilation=dilation, bias=bias))
-        if dropout is not None: conv.append(nn.Dropout(p=dropout))
-                        
-        return nn.Sequential(*conv)
-
-    def create_mask(self, size):
-        mask = tril(ones(size, size) == 1)
-        mask = mask.float()
-        mask = mask.masked_fill(mask == 0, float('-inf')) # convert zeros to -inf
-        mask = mask.masked_fill(mask == 1, float(0.0)) # convert ones to 0
-        return mask
-    
-
-def tv_model(model_param):
-    """A torchvision model launcher"""
-    from torchvision import models as torchvisionmodels
-    
-    launcher = getattr(torchvisionmodels, model_param['model_name'])
-    model = launcher(**model_param['tv_param'])
-
-    def forward(data): # patch
-        return model._forward_impl(data['image'])
-    
-    model.forward = forward
-    logger.info('CModel.tv_model torchvision model {} loaded...'.format(model_param['model_name'])) 
-    return model
-    
-    
-class SModel(CModel):
-    """TODO:  A base class wrapper for cosmosis sklearn models
-    """
-    def build(self):
-        pass
-
-      
 class FFNet(CModel):
-    model_config = {}
-    model_config['simple'] = {'shape': [('in_channels',1),(1,1),(1,1),(1,'out_channels')], 
-                              'dropout': [.1, .2, .3]}
+    """Configurable feedforward network."""
 
-    model_config['funnel'] = {'shape': [('in_channels',1),(1,1),(1,1),
-                                        (1,1/2),(1/2,1/2),(1/2,'out_channels')], 
-                              'dropout': [.1, .2, .3, .1, .2]}
+    PRESETS: dict[str, dict[str, Any]] = {
+        "simple": {
+            "scales": [1.0, 1.0, 1.0],
+            "dropout": [0.1, 0.2, 0.3],
+        },
+        "funnel": {
+            "scales": [1.0, 1.0, 1.0, 0.5, 0.5],
+            "dropout": [0.1, 0.2, 0.3, 0.1, 0.2],
+        },
+    }
 
-    def build(self, model_name='funnel', activation='ReLU', 
-                  in_channels=0, hidden=0, out_channels=0):
+    def __init__(
+        self,
+        in_channels: int,
+        hidden: int,
+        out_channels: int,
+        preset: str = "funnel",
+        activation: str = "ReLU",
+        norm: bool = True,
+        **base_kwargs: Any,
+    ):
+        super().__init__(**base_kwargs)
+        if preset not in self.PRESETS:
+            raise ValueError(f"Unknown preset {preset!r}. Choose from {list(self.PRESETS)}.")
 
-        config = FFNet.model_config[model_name]
-        self.layers = []
-        
-        self.layers.append(self.ff_unit(in_channels, int(config['shape'][0][1]*hidden),
-                                        dropout=config['dropout'][0],
-                                        norm=True,
-                                        activation=activation))
-        
-        for i, s in enumerate(config['shape'][1:-1]):
-            self.layers.append(self.ff_unit(int(s[0]*hidden), int(s[1]*hidden), 
-                                            dropout=config['dropout'][i+1],
-                                            norm=True,
-                                            activation=activation))
-            
-        self.layers.append(self.ff_unit(int(config['shape'][-1][0]*hidden), out_channels,
-                                        dropout=None,
-                                        norm=False,
-                                        activation=None))
-        
-        logger.info('CModel.FFNet model loaded...')
-
-    def _init_weights(self, module):
-        if isinstance(module, nn.Linear):
-            nn.init.normal_(module.weight, mean=0, std=1)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
-
-
-class Flatten(nn.Module):
-    def forward(self, x):
-        return flatten(x)
+        cfg = self.PRESETS[preset]
+        dims = [in_channels] + [int(s * hidden) for s in cfg["scales"]]
+        for i in range(len(dims) - 1):
+            self.layers.append(
+                ff_unit(dims[i], dims[i + 1], activation=activation, norm=norm, dropout=cfg["dropout"][i])
+            )
+        self.layers.append(ff_unit(dims[-1], out_channels, activation=None, norm=False, dropout=None))
+        logger.info("FFNet (%s) initialized with %d params", preset, self.count_params())
 
 
 class IdentityModel(CModel):
-    def build(self, *args, **kwargs):
-        self.layers = []
+    def __init__(self, **base_kwargs: Any):
+        super().__init__(**base_kwargs)
         self.layers.append(nn.Identity())
 
 
-class Attention(CModel):
-    """
-    d_vec = dimension embedding vector
-    n_head = number of attention heads
-    """
+class CausalSelfAttention(nn.Module):
+    """Multi-head causal self-attention using PyTorch scaled_dot_product_attention."""
 
-    def build(self, d_vec=0, n_head=0, **model_param):
-
-        self.d_vec = d_vec
+    def __init__(self, d_model: int, n_head: int, dropout: float = 0.1):
+        super().__init__()
+        if d_model % n_head != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_head ({n_head}).")
+        self.d_model = d_model
         self.n_head = n_head
-        assert d_vec % n_head == 0
-        
-        # key, query, value projections for all heads, but in a batch
-        self.attn = nn.Linear(d_vec, 3 * d_vec, bias=False)
-        self.proj = nn.Linear(d_vec, d_vec, bias=False)
+        self.dropout = dropout
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.proj = nn.Linear(d_model, d_model, bias=False)
+        self.proj_dropout = nn.Dropout(dropout)
 
-        self.attn_dropout = nn.Dropout(p=.1)
-        self.proj_dropout = nn.Dropout(p=.1)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape
+        head_dim = C // self.n_head
+        q, k, v = self.qkv(x).split(self.d_model, dim=2)
+        q = q.view(B, T, self.n_head, head_dim).transpose(1, 2)
+        k = k.view(B, T, self.n_head, head_dim).transpose(1, 2)
+        v = v.view(B, T, self.n_head, head_dim).transpose(1, 2)
 
-    def forward(self, x):
-        batch, d_seq, d_vec = x.size() # d_seq = dimesion sequence (time/sentence length)
-        assert d_vec == self.d_vec
-        # calculate query, key, values for all heads in batch and move head forward to be the batch dim
-        q, k, v  = self.attn(x).split(self.d_vec, dim=2)
-        k = k.view(batch, d_seq, self.n_head, d_vec // self.n_head).transpose(1, 2) # (batch, n_head, d_seq, hs)
-        q = q.view(batch, d_seq, self.n_head, d_vec // self.n_head).transpose(1, 2) # (batch, n_head, d_seq, hs)
-        v = v.view(batch, d_seq, self.n_head, d_vec // self.n_head).transpose(1, 2) # (batch, n_head, d_seq, hs)
-        # self-attend: (batch, n_head, d_seq, hs) x (batch, n_head, hs, d_seq) -> (B, nh, T, T)
-        y = F.scaled_dot_product_attention(q, k, v, 
-                attn_mask=None, dropout_p=.1 if self.training else 0, is_causal=True)
-        # re-assemble all head outputs side by side
-        y = y.transpose(1, 2).contiguous().view(batch, d_seq, d_vec) 
-        y = self.proj_dropout(self.proj(y))
-        
-        return y
+        y = F.scaled_dot_product_attention(
+            q, k, v, dropout_p=self.dropout if self.training else 0.0, is_causal=True
+        )
+        y = y.transpose(1, 2).contiguous().view(B, T, C)
+        return self.proj_dropout(self.proj(y))
 
 
-class Block(CModel):
+class TransformerBlock(nn.Module):
+    """Pre-norm Transformer block with causal attention and GELU MLP."""
 
-    def build(self, d_vec=0, **model_param):
-        self.ln_1 = nn.LayerNorm(d_vec, bias=False)
-        self.attn = Attention(**model_param)
-        self.ln_2 = nn.LayerNorm(d_vec, bias=False)
-        self.ffnet = FFNet(model_name='funnel', in_channels=d_vec, hidden=2*d_vec, 
-                                                   out_channels=d_vec, **model_param)
-    def forward(self, x):
+    def __init__(self, d_model: int, n_head: int, mlp_ratio: int = 4, dropout: float = 0.1):
+        super().__init__()
+        self.ln_1 = nn.LayerNorm(d_model, bias=False)
+        self.attn = CausalSelfAttention(d_model, n_head, dropout=dropout)
+        self.ln_2 = nn.LayerNorm(d_model, bias=False)
+        self.mlp = nn.Sequential(
+            nn.Linear(d_model, mlp_ratio * d_model, bias=False),
+            nn.GELU(),
+            nn.Linear(mlp_ratio * d_model, d_model, bias=False),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = x + self.attn(self.ln_1(x))
-        x = x + self.ffnet(self.ln_2(x))
+        x = x + self.mlp(self.ln_2(x))
         return x
 
 
-class GPT(CModel):
-    """https://github.com/karpathy/nanoGPT"""
+class GPT(nn.Module):
+    """Minimal nanoGPT-style causal language model."""
 
-    def build(self, n_layer=0, d_vec=0, d_vocab=0, d_gen=0, 
-                          temperature=1, top_k=None, **model_param):
-        self.d_gen = d_gen # token length generated
-        self.temperature, self.top_k = temperature, top_k
-        self.dropout = nn.Dropout(p=.1)
-        self.layers = [Block(**model_param) for _ in range(n_layer)]
-        self.layer_norm = nn.LayerNorm(d_vec, bias=False)
-        self.lm_head = nn.Linear(d_vec, d_vocab, bias=False)
-        # weight tying
-        self.embedding_layer['tokens'].weight = self.lm_head.weight
-        self.generate = False
-  
-    def _init_weights(self, module):
-        if isinstance(module, nn.Linear):
-            nn.init.normal_(module.weight, mean=0.0, std=.02)
-            if module.bias is not None:
+    def __init__(
+        self,
+        vocab_size: int,
+        block_size: int,
+        n_layer: int,
+        n_head: int,
+        d_model: int,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.block_size = block_size
+        self.token_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(block_size, d_model)
+        self.drop = nn.Dropout(dropout)
+        self.blocks = nn.ModuleList(
+            TransformerBlock(d_model, n_head, dropout=dropout) for _ in range(n_layer)
+        )
+        self.ln_f = nn.LayerNorm(d_model, bias=False)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+        # Weight tying
+        self.token_emb.weight = self.lm_head.weight
+        self.apply(self._init_weights)
+        logger.info("GPT initialized with %d params", sum(p.numel() for p in self.parameters()))
+
+    @staticmethod
+    def _init_weights(module: nn.Module) -> None:
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if isinstance(module, nn.Linear) and module.bias is not None:
                 nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.Embedding):
-            nn.init.normal_(module.weight, mean=0.0, std=.02)
 
-    def forward(self, data):
-        if self.generate is True:
-            return self._generate(data)  
-        else: 
-            logits = self._forward(data)
-            if logits.dim() == 3:
-                return transpose(logits, 1, 2)
-            else:
-                return logits
-            
-    def _forward(self, data):
-        embedded_dict = self.embed_features(data)
-        x = self.dropout(embedded_dict['tokens'] + embedded_dict['position'])
-        for block in self.layers:
+    def forward(self, data: dict[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
+        """Return logits of shape (B, V, T) for direct use with CrossEntropyLoss."""
+        if isinstance(data, dict):
+            tokens = data["tokens"]
+            pos = data.get("position")
+        else:
+            tokens = data
+            pos = None
+
+        _, T = tokens.shape
+        if T > self.block_size:
+            raise ValueError(f"Sequence length {T} exceeds block_size {self.block_size}.")
+        if pos is None:
+            pos = torch.arange(T, device=tokens.device)
+
+        x = self.drop(self.token_emb(tokens) + self.pos_emb(pos))
+        for block in self.blocks:
             x = block(x)
-        x = self.layer_norm(x)
-        logits = self.lm_head(x)
-        
-        return logits
+        logits = self.lm_head(self.ln_f(x))  # (B, T, V)
+        return logits.transpose(1, 2)  # (B, V, T)
 
-    def _generate(self, prompt):
-        """
-        prompt = {'tokens': 'some words'}     
-        logits = (n_batch, d_gen, d_vocab)
-        self.d_gen >= len(prompt)
-        """
-        logits = self._forward(prompt)
-        while logits.shape[1] < self.d_gen:
-            if self.top_k is not None:
-                v, _ = topk(logits.squeeze(), min(self.top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = -float('Inf')
+    @torch.no_grad()
+    def generate(
+        self,
+        tokens: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+    ) -> torch.Tensor:
+        """Autoregressively sample `max_new_tokens` given prompt `tokens` of shape (B, T)."""
+        if temperature <= 0:
+            raise ValueError("temperature must be > 0.")
+
+        was_training = self.training
+        self.eval()
+        idx = tokens
+        for _ in range(max_new_tokens):
+            idx_cond = idx[:, -self.block_size :]
+            logits = self.forward(idx_cond).transpose(1, 2)[:, -1, :] / temperature  # (B, V)
+            if top_k is not None:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits = logits.masked_fill(logits < v[:, [-1]], float("-inf"))
             probs = F.softmax(logits, dim=-1)
-            tokens = multinomial(probs.squeeze(), num_samples=1)
-            tokens = transpose(tokens, 0, 1)
-            data = {'tokens': tokens, 
-                    'position': arange(0, tokens.shape[-1], dtype=long).to(self.device)}
-            next = self._forward(data)
-            next = next[:,-1:,:]
-            next = next * self.temperature
-            logits = cat((logits, next), dim=1)
-            
-        return logits
+            next_token = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat((idx, next_token), dim=1)
+
+        self.train(was_training)
+        return idx
 
 
+class _TVModelWrapper(nn.Module):
+    def __init__(self, backbone: nn.Module, image_key: str = "image"):
+        super().__init__()
+        self.backbone = backbone
+        self.image_key = image_key
+
+    def forward(self, data: Any) -> torch.Tensor:
+        x = data[self.image_key] if isinstance(data, dict) else data
+        return self.backbone(x)
+
+
+def tv_model(model_name: str, image_key: str = "image", **tv_param: Any) -> nn.Module:
+    """Load a torchvision model wrapped to accept either dict batches or raw tensors."""
+    from torchvision import models as tv_models
+
+    backbone = getattr(tv_models, model_name)(**tv_param)
+    logger.info("Loaded torchvision model: %s", model_name)
+    return _TVModelWrapper(backbone, image_key=image_key)
