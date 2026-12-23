@@ -270,14 +270,44 @@ class Trainer:
             torch.cuda.empty_cache()
 
 
-def plot_history(csv_path: str | Path, logy: bool = False, save_path: str | Path | None = None) -> None:
-    """Plot logged metrics from a training history CSV."""
+def plot_history(
+    csv_path: str | Path,
+    logy: bool = False,
+    save_path: str | Path | None = None,
+) -> None:
+    """Plot logged loss and metric curves from a training history CSV."""
     df = pd.read_csv(csv_path)
-    cols = [c for c in ("train_loss", "val_loss", "train_metric", "val_metric") if c in df and df[c].notna().any()]
-    ax = df.plot(x="epoch", y=cols, logy=logy)
-    ax.set_ylabel("Value")
+    loss_cols = [c for c in ("train_loss", "val_loss") if c in df and df[c].notna().any()]
+    metric_cols = [c for c in ("train_metric", "val_metric") if c in df and df[c].notna().any()]
+
+    x = "epoch" if "epoch" in df.columns else None
+    n_panels = int(bool(loss_cols)) + int(bool(metric_cols))
+    if n_panels == 0:
+        return
+
+    fig, axes = plt.subplots(1, n_panels, figsize=(6 * n_panels, 4), sharex=x is not None)
+    axes_list = [axes] if n_panels == 1 else list(axes)
+    idx = 0
+
+    if loss_cols:
+        ax_loss = axes_list[idx]
+        idx += 1
+        df.plot(x=x, y=loss_cols, ax=ax_loss, marker="o", logy=logy)
+        ax_loss.set_title("Loss")
+        ax_loss.set_ylabel("Loss")
+        ax_loss.grid(True, which="both", alpha=0.3)
+
+    if metric_cols:
+        ax_metric = axes_list[idx]
+        df.plot(x=x, y=metric_cols, ax=ax_metric, marker="o", logy=False)
+        ax_metric.axhline(0.0, color="gray", linestyle="--", linewidth=1)
+        ax_metric.set_title("Metric")
+        ax_metric.set_ylabel("Metric")
+        ax_metric.grid(True, alpha=0.3)
+
+    plt.tight_layout()
     if save_path is not None:
         plt.savefig(save_path, bbox_inches="tight")
-        plt.close()
+        plt.close(fig)
     else:
         plt.show()
